@@ -201,8 +201,12 @@ token = SHA256(clientId + ":" + SHA256(clientSecret) + ":" + timestamp)
 `ReceiveLoopAsync()` 循环接收 WebSocket 帧，按类型分发：
 
 - **Text 帧** → 累积分片组装完整 JSON → `HandleTextMessage()` → 按 `type` 字段路由到对应 handler
-- **Binary 帧** → `HandleBinaryMessage()` → 解析帧头 → 写入 `_downloads` 对应上下文
+- **Binary 帧** → 累积分片组装完整帧（单片完整帧走零拷贝快路径）→ `ProcessBinaryFrameAsync()` → 解析帧头 → 写入 `PendingDownloads`（流式 `Pipe` 会话）或 `PendingUploads`
 - **Close 帧** → `HandleClose()` → 发送响应后退出循环
+
+**流式下载处理**（`HandleDownloadRequestAsync`）：
+
+`ReceiveLoopAsync` 收到 `download_request` 后，先同步提取 `requestId` 与 `path` 字符串，再通过 `Task.Run` 异步派发，不阻塞接收循环。处理器使用 `FileStream(..., FileOptions.Asynchronous | FileOptions.SequentialScan)` 复用 64KB 缓冲区逐块读取并发送二进制帧（由 `_sendLock` 串行保护，防止与心跳 `ping` 并发 `SendAsync`），完成后发送 `download_complete`。不再整文件 `File.ReadAllBytesAsync` 进内存。
 
 ### 路径安全
 
@@ -272,10 +276,13 @@ while (webSocket.State == WebSocketState.Open)
 
 **Binary 帧分发逻辑**（`ProcessBinaryFrameAsync`）：
 
-1. 解析帧头 `(requestId, chunkIndex, totalChunks)`
-2. 优先检查 `PendingDownloadStreams`（WS 下载场景）
-3. 其次检查 `PendingUploads`（ws 上传场景）
-4. 无匹配 → 警告日志
+1. 在 `ReceiveLoopAsync` 中通过 `AccumulateBinaryFrame` 累积跨缓冲区二进制帧分片（单片完整帧走零拷贝快路径），完整帧到达后再解析
+2. 解析帧头 `(requestId, chunkIndex, totalChunks)`
+3. 优先检查 `PendingDownloads`（WS 流式下载会话 `WsDownloadSession`：有界 `Pipe` 4MB/2MB 背压、60s 背压超时、读端提前释放自动清理）
+4. 其次检查 `PendingUploads`（WS 上传场景）
+5. 无匹配 → 警告日志
+
+**并发发送保护**：`SendJsonAsync` 与 `SendBinaryAsync` 通过 `ConditionalWeakTable<WebSocket, SemaphoreSlim>` 按连接串行化 `SendAsync`，避免并发下载/上传/心跳 `pong` 冲突。
 
 ### PendingUpload 上下文
 
@@ -299,7 +306,7 @@ while (webSocket.State == WebSocketState.Open)
 |---|---|---|---|
 | `PendingUploads` | requestId | `PendingUpload` | 中间件接收二进制帧 → 写入待处理上传 |
 | `PendingResponses` | requestId | `TaskCompletionSource<JsonDocument>` | WsStorageStrategy 等待 WS 客户端的文本响应 |
-| `PendingDownloadStreams` | requestId | `MemoryStream` | WsStorageStrategy.ReadAsync 接收二进制下载数据 |
+| `PendingDownloads` | requestId | `WsDownloadSession` | WsStorageStrategy.ReadAsync 经有界 `Pipe` 边收边发接收二进制下载数据（替代旧 `PendingDownloadStreams`） |
 
 ---
 
@@ -399,17 +406,17 @@ class WsClientConnection {
 
 `WsStorageStrategy` 实现 `IStorageStrategy` 接口，通过 WebSocket 将文件操作转发到远程节点。
 
-### ReadAsync — 远程下载
+### ReadAsync — 远程流式下载
 
 ```
 1. ClientRouter 选节点
-2. 注册 PendingDownloadStreams[requestId] = new MemoryStream()
+2. 注册 PendingDownloads[requestId] = new WsDownloadSession(clientId, requestId)（有界 Pipe 4MB/2MB）
 3. SendJson(download_request)
-4. 等待 download_complete (PendingResponses, 30s 超时)
-5. stream.Position = 0 → 返回
+4. 仅等待首块数据到达（或 0 字节完成 / 错误，FirstChunkTimeoutSeconds = 30s）
+5. 立即返回 WsDownloadStream（单次读空闲超时 60s），由调用方边收边解密发往 HTTP 响应
 ```
 
-二进制帧到达时由中间件 `ProcessBinaryFrameAsync` 写入 `PendingDownloadStreams`。
+二进制帧到达时由中间件 `ProcessBinaryFrameAsync` 写入 `WsDownloadSession`（首块写入后、`FlushAsync` 前立刻唤醒消费端，杜绝背压死锁）；`download_complete` / `download_error` 或节点断开时完成/失败会话并从 `PendingDownloads` 移除。404 错误映射为 `FileNotFoundException`，可在发送 HTTP 200 头之前准确返回 404。
 
 ### WriteAsync — 远程上传
 

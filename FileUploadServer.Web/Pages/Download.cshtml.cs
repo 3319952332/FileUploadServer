@@ -64,7 +64,6 @@ public class DownloadModel : PageModel
             return Forbid();
         }
 
-        byte[] fileBytes;
         Stream sourceStream;
         using var diScope = _scopeFactory.CreateScope();
         var services = diScope.ServiceProvider;
@@ -84,26 +83,16 @@ public class DownloadModel : PageModel
             return StatusCode(503, $"Storage node unavailable: {ex.Message}");
         }
 
-        // 解密流已由共享服务按需包装，读入内存后返回
-        try
-        {
-            using var ms = new MemoryStream();
-            await sourceStream.CopyToAsync(ms);
-            fileBytes = ms.ToArray();
-        }
-        finally
-        {
-            sourceStream.Dispose();
-        }
+        // 直接返回流式结果（FileStreamResult 会在传输结束/中断时自动释放 sourceStream）
         if (preview == true)
         {
             // 预览模式：inline 直接在浏览器打开，不下载
-            return File(fileBytes, file.ContentType);
+            return File(sourceStream, file.ContentType);
         }
         else
         {
             // 下载模式：attachment 强制下载
-            return File(fileBytes, file.ContentType, file.FileName);
+            return File(sourceStream, file.ContentType, file.FileName);
         }
     }
 }

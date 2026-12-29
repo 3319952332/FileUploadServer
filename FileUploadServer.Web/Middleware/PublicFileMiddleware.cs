@@ -159,7 +159,23 @@ public class PublicFileMiddleware
             }
 
             // ====================================================================
-            // Step 8.5 + Step 9: 统一打开解密流（WS 存储 / 本地存储 + 透明解密）
+            // Step 8.5: 提前计算 ETag 并检查条件请求（304 命中时不再向 WS 节点拉取）
+            // ====================================================================
+            var etag = GenerateEtag(fileItem.StoredFileName, fileItem.FileSize, fileItem.UploadedAt);
+            var ifNoneMatch = context.Request.Headers["If-None-Match"].FirstOrDefault();
+            if (!string.IsNullOrEmpty(ifNoneMatch) && ifNoneMatch == etag)
+            {
+                _logger.LogDebug("ETag 匹配，返回 304: {Path} ETag: {Etag}", filePath, etag);
+                context.Response.Headers["Cache-Control"] = opts.CacheControl;
+                context.Response.Headers["ETag"] = etag;
+                context.Response.Headers["Last-Modified"] = fileItem.UploadedAt.ToString("R");
+                context.Response.Headers["X-Content-Type-Options"] = "nosniff";
+                context.Response.StatusCode = StatusCodes.Status304NotModified;
+                return;
+            }
+
+            // ====================================================================
+            // Step 9: 统一打开解密流（WS 存储 / 本地存储 + 透明解密）
             // ====================================================================
             var downloadService = context.RequestServices.GetRequiredService<FileDownloadService>();
             Stream fileStream;
@@ -184,61 +200,45 @@ public class PublicFileMiddleware
                 return;
             }
 
-            // ====================================================================
-            // Step 10: 设置响应头
-            // ====================================================================
-            var contentType = string.IsNullOrEmpty(fileItem.ContentType)
-                ? "application/octet-stream"
-                : fileItem.ContentType;
-
-            context.Response.ContentType = contentType;
-
-            // Content-Disposition: inline 允许浏览器预览
-            var contentDisposition = IsPreviewableContentType(contentType)
-                ? $"inline; filename=\"{fileItem.FileName}\""
-                : $"attachment; filename=\"{fileItem.FileName}\"";
-
-            context.Response.Headers["Content-Disposition"] = contentDisposition;
-
-            // Cache-Control
-            context.Response.Headers["Cache-Control"] = opts.CacheControl;
-
-            // ETag（使用文件存储名、大小、上传时间的组合）
-            var etag = GenerateEtag(fileItem.StoredFileName, fileItem.FileSize, fileItem.UploadedAt);
-            context.Response.Headers["ETag"] = etag;
-
-            // Last-Modified
-            context.Response.Headers["Last-Modified"] = fileItem.UploadedAt.ToString("R");
-
-            // Content-Length（解密后明文大小即 FileSize）
-            context.Response.ContentLength = fileItem.FileSize;
-
-            // 额外的安全头
-            context.Response.Headers["X-Content-Type-Options"] = "nosniff";
-
-            // ====================================================================
-            // Step 11: 检查条件请求（If-None-Match -> 304 Not Modified）
-            // ====================================================================
-            var ifNoneMatch = context.Request.Headers["If-None-Match"].FirstOrDefault();
-            if (!string.IsNullOrEmpty(ifNoneMatch) && ifNoneMatch == etag)
-            {
-                _logger.LogDebug("ETag 匹配，返回 304: {Path} ETag: {Etag}", filePath, etag);
-                context.Response.StatusCode = StatusCodes.Status304NotModified;
-                context.Response.ContentLength = null;
-                context.Response.Headers.Remove("Content-Type");
-                context.Response.Headers.Remove("Content-Disposition");
-                return;
-            }
-
-            // ====================================================================
-            // Step 12: 流式返回文件内容
-            // ====================================================================
-            _logger.LogInformation("开始流式返回公共文件: {Path} (ID: {Id}, Size: {Size})",
-                filePath, fileItem.Id, fileItem.FileSize);
-
+            // 立刻托管流生命周期，确保响应头设置或流式拷贝中任何异常/取消都能及时释放
             await using (fileStream)
             {
-                await fileStream.CopyToAsync(context.Response.Body);
+                // ====================================================================
+                // Step 10: 设置响应头
+                // ====================================================================
+                var contentType = string.IsNullOrEmpty(fileItem.ContentType)
+                    ? "application/octet-stream"
+                    : fileItem.ContentType;
+
+                context.Response.ContentType = contentType;
+
+                // Content-Disposition: inline 允许浏览器预览
+                var contentDisposition = IsPreviewableContentType(contentType)
+                    ? $"inline; filename=\"{fileItem.FileName}\""
+                    : $"attachment; filename=\"{fileItem.FileName}\"";
+
+                context.Response.Headers["Content-Disposition"] = contentDisposition;
+
+                // Cache-Control
+                context.Response.Headers["Cache-Control"] = opts.CacheControl;
+
+                // ETag / Last-Modified
+                context.Response.Headers["ETag"] = etag;
+                context.Response.Headers["Last-Modified"] = fileItem.UploadedAt.ToString("R");
+
+                // Content-Length（解密后明文大小即 FileSize）
+                context.Response.ContentLength = fileItem.FileSize;
+
+                // 额外的安全头
+                context.Response.Headers["X-Content-Type-Options"] = "nosniff";
+
+                // ====================================================================
+                // Step 11: 流式返回文件内容（边收边解密写出）
+                // ====================================================================
+                _logger.LogInformation("开始流式返回公共文件: {Path} (ID: {Id}, Size: {Size})",
+                    filePath, fileItem.Id, fileItem.FileSize);
+
+                await fileStream.CopyToAsync(context.Response.Body, context.RequestAborted);
             }
         }
         finally

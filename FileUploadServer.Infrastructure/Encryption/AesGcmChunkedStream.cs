@@ -307,6 +307,7 @@ public class AesGcmDecryptStream : Stream
     private int _currentChunkIndex;
     private long _knownPlaintextLength;
     private readonly long _innerStreamAvailableLength;
+    private readonly bool _leaveOpen;
     private readonly ILogger? _logger;
 
     /// <summary>
@@ -315,15 +316,18 @@ public class AesGcmDecryptStream : Stream
     /// <param name="innerStream">读取加密数据的源流</param>
     /// <param name="keyProvider">密钥提供者，用于获取指定版本的 Master Key</param>
     /// <param name="logger">日志记录器（可选）</param>
+    /// <param name="leaveOpen">释放解密流时是否保持底层流打开（默认 true，向后兼容）</param>
     /// <exception cref="ArgumentNullException">innerStream 或 keyProvider 为 null</exception>
     public AesGcmDecryptStream(
         Stream innerStream,
         IKeyProvider keyProvider,
-        ILogger? logger = null)
+        ILogger? logger = null,
+        bool leaveOpen = true)
     {
         _innerStream = innerStream ?? throw new ArgumentNullException(nameof(innerStream));
         _keyProvider = keyProvider ?? throw new ArgumentNullException(nameof(keyProvider));
         _logger = logger;
+        _leaveOpen = leaveOpen;
 
         if (innerStream.CanSeek)
         {
@@ -414,6 +418,52 @@ public class AesGcmDecryptStream : Stream
             int toCopy = Math.Min(remaining, available);
 
             Buffer.BlockCopy(_currentDecryptedChunk!, _chunkOffset, buffer, currentOffset, toCopy);
+            _chunkOffset += toCopy;
+            currentOffset += toCopy;
+            remaining -= toCopy;
+            totalRead += toCopy;
+            _plaintextPosition += toCopy;
+        }
+
+        return totalRead;
+    }
+
+    /// <inheritdoc />
+    public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(buffer);
+        ArgumentOutOfRangeException.ThrowIfNegative(offset);
+        ArgumentOutOfRangeException.ThrowIfNegative(count);
+        if (offset + count > buffer.Length)
+            throw new ArgumentException("Offset and count exceed buffer length.");
+
+        return ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+    }
+
+    /// <inheritdoc />
+    public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        await EnsureHeaderParsedAsync(cancellationToken).ConfigureAwait(false);
+
+        int totalRead = 0;
+        int currentOffset = 0;
+        int remaining = buffer.Length;
+
+        while (remaining > 0)
+        {
+            if (_currentDecryptedChunk == null || _chunkOffset >= _currentChunkDataLength)
+            {
+                if (!await LoadNextChunkAsync(cancellationToken).ConfigureAwait(false))
+                    break;
+            }
+
+            int available = _currentChunkDataLength - _chunkOffset;
+            int toCopy = Math.Min(remaining, available);
+
+            _currentDecryptedChunk.AsMemory(_chunkOffset, toCopy)
+                .CopyTo(buffer.Slice(currentOffset, toCopy));
             _chunkOffset += toCopy;
             currentOffset += toCopy;
             remaining -= toCopy;
@@ -516,6 +566,35 @@ public class AesGcmDecryptStream : Stream
     public override void Write(byte[] buffer, int offset, int count) =>
         throw new NotSupportedException("AesGcmDecryptStream does not support writing.");
 
+    private static int ReadExactOrEof(Stream stream, byte[] buffer, int offset, int count)
+    {
+        int totalRead = 0;
+        while (totalRead < count)
+        {
+            int read = stream.Read(buffer, offset + totalRead, count - totalRead);
+            if (read == 0)
+                break;
+            totalRead += read;
+        }
+        return totalRead;
+    }
+
+    private static async ValueTask<int> ReadExactOrEofAsync(
+        Stream stream, byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+    {
+        int totalRead = 0;
+        while (totalRead < count)
+        {
+            int read = await stream.ReadAsync(
+                buffer.AsMemory(offset + totalRead, count - totalRead),
+                cancellationToken).ConfigureAwait(false);
+            if (read == 0)
+                break;
+            totalRead += read;
+        }
+        return totalRead;
+    }
+
     /// <summary>
     /// 解析文件头（首次读取时调用）
     /// </summary>
@@ -523,7 +602,20 @@ public class AesGcmDecryptStream : Stream
     private void ParseHeader()
     {
         byte[] header = new byte[EncryptedFileConstants.HeaderSize];
-        int read = _innerStream.Read(header, 0, header.Length);
+        int read = ReadExactOrEof(_innerStream, header, 0, header.Length);
+        ProcessHeaderBytes(header, read);
+    }
+
+    private async ValueTask ParseHeaderAsync(CancellationToken cancellationToken)
+    {
+        byte[] header = new byte[EncryptedFileConstants.HeaderSize];
+        int read = await ReadExactOrEofAsync(_innerStream, header, 0, header.Length, cancellationToken)
+            .ConfigureAwait(false);
+        ProcessHeaderBytes(header, read);
+    }
+
+    private void ProcessHeaderBytes(byte[] header, int read)
+    {
         if (read < EncryptedFileConstants.HeaderSize)
         {
             throw new CryptographicException(
@@ -579,6 +671,15 @@ public class AesGcmDecryptStream : Stream
         }
     }
 
+    private async ValueTask EnsureHeaderParsedAsync(CancellationToken cancellationToken)
+    {
+        if (!_headerParsed)
+        {
+            await ParseHeaderAsync(cancellationToken).ConfigureAwait(false);
+            _headerParsed = true;
+        }
+    }
+
     /// <summary>
     /// 从内部流加载并解密下一个数据块
     /// </summary>
@@ -587,30 +688,57 @@ public class AesGcmDecryptStream : Stream
     {
         _currentChunkIndex++;
 
-        // 读取 Nonce
+        // 读取 Nonce（循环读满，兼容非 Seek 流的部分读）
         byte[] nonce = new byte[EncryptedFileConstants.NonceSize];
-        int nonceRead = _innerStream.Read(nonce, 0, nonce.Length);
-        if (nonceRead < EncryptedFileConstants.NonceSize)
+        int nonceRead = ReadExactOrEof(_innerStream, nonce, 0, nonce.Length);
+        if (nonceRead == 0)
         {
-            // 没有更多数据
+            // 正常 EOF
             _currentDecryptedChunk = null;
             return false;
+        }
+        if (nonceRead < EncryptedFileConstants.NonceSize)
+        {
+            throw new CryptographicException(
+                $"Truncated encrypted file: expected {EncryptedFileConstants.NonceSize} bytes for nonce, got {nonceRead} at chunk {_currentChunkIndex}.");
         }
 
         // 读取 Ciphertext（读取到流末尾或块大小）
         // GCM 模式下密文长度等于明文长度。最后一个块可能不满 _blockSize。
         // 先把 nonce 之后所有可用数据读出来，再分离密文和认证标签。
         byte[] rawData = new byte[_blockSize + EncryptedFileConstants.AuthTagSize];
-        int rawDataRead = 0;
-        int rawCapacity = rawData.Length;
+        int rawDataRead = ReadExactOrEof(_innerStream, rawData, 0, rawData.Length);
 
-        while (rawDataRead < rawCapacity)
+        return DecryptLoadedChunk(nonce, rawData, rawDataRead);
+    }
+
+    private async ValueTask<bool> LoadNextChunkAsync(CancellationToken cancellationToken)
+    {
+        _currentChunkIndex++;
+
+        byte[] nonce = new byte[EncryptedFileConstants.NonceSize];
+        int nonceRead = await ReadExactOrEofAsync(_innerStream, nonce, 0, nonce.Length, cancellationToken)
+            .ConfigureAwait(false);
+        if (nonceRead == 0)
         {
-            int chunkRead = _innerStream.Read(rawData, rawDataRead, rawCapacity - rawDataRead);
-            if (chunkRead == 0) break;
-            rawDataRead += chunkRead;
+            _currentDecryptedChunk = null;
+            return false;
+        }
+        if (nonceRead < EncryptedFileConstants.NonceSize)
+        {
+            throw new CryptographicException(
+                $"Truncated encrypted file: expected {EncryptedFileConstants.NonceSize} bytes for nonce, got {nonceRead} at chunk {_currentChunkIndex}.");
         }
 
+        byte[] rawData = new byte[_blockSize + EncryptedFileConstants.AuthTagSize];
+        int rawDataRead = await ReadExactOrEofAsync(_innerStream, rawData, 0, rawData.Length, cancellationToken)
+            .ConfigureAwait(false);
+
+        return DecryptLoadedChunk(nonce, rawData, rawDataRead);
+    }
+
+    private bool DecryptLoadedChunk(byte[] nonce, byte[] rawData, int rawDataRead)
+    {
         if (rawDataRead < EncryptedFileConstants.AuthTagSize)
         {
             if (rawDataRead > 0)
@@ -622,8 +750,8 @@ public class AesGcmDecryptStream : Stream
 
         // 最后 16 字节是认证标签，其余是密文
         int ciphertextRead = rawDataRead - EncryptedFileConstants.AuthTagSize;
-        byte[] ciphertext = rawData.AsSpan(0, ciphertextRead).ToArray();
-        byte[] tag = rawData.AsSpan(ciphertextRead, EncryptedFileConstants.AuthTagSize).ToArray();
+        var ciphertextSpan = rawData.AsSpan(0, ciphertextRead);
+        var tagSpan = rawData.AsSpan(ciphertextRead, EncryptedFileConstants.AuthTagSize);
 
         // 解密
         byte[] plaintext = new byte[ciphertextRead];
@@ -632,7 +760,7 @@ public class AesGcmDecryptStream : Stream
             if (_masterKey is null)
                 throw new CryptographicException("Master key not available for decryption.");
             using var aesGcm = new AesGcm(_masterKey, EncryptedFileConstants.AuthTagSize);
-            aesGcm.Decrypt(nonce, ciphertext.AsSpan(0, ciphertextRead), tag, plaintext);
+            aesGcm.Decrypt(nonce, ciphertextSpan, tagSpan, plaintext);
         }
         catch (CryptographicException ex)
         {
@@ -676,7 +804,30 @@ public class AesGcmDecryptStream : Stream
                 Array.Clear(_masterKey, 0, _masterKey.Length);
             }
             _currentDecryptedChunk = null;
+            if (!_leaveOpen)
+            {
+                _innerStream.Dispose();
+            }
         }
         base.Dispose(disposing);
+    }
+
+    /// <inheritdoc />
+    public override async ValueTask DisposeAsync()
+    {
+        if (!_disposed)
+        {
+            _disposed = true;
+            if (_masterKey is not null)
+            {
+                Array.Clear(_masterKey, 0, _masterKey.Length);
+            }
+            _currentDecryptedChunk = null;
+            if (!_leaveOpen)
+            {
+                await _innerStream.DisposeAsync().ConfigureAwait(false);
+            }
+        }
+        GC.SuppressFinalize(this);
     }
 }

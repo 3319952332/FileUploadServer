@@ -15,8 +15,11 @@ public class WsStorageStrategy : IStorageStrategy
     private readonly WsConnectionManager _connectionManager;
     private readonly ILogger<WsStorageStrategy> _logger;
 
-    /// <summary>操作超时时间（秒）。</summary>
+    /// <summary>写入/删除等操作超时时间（秒）。</summary>
     private const int OperationTimeoutSeconds = 30;
+
+    /// <summary>流式下载等待首块数据或错误响应的超时时间（秒）。</summary>
+    private const int FirstChunkTimeoutSeconds = 30;
 
     public WsStorageStrategy(
         WsConnectionManager connectionManager,
@@ -27,64 +30,55 @@ public class WsStorageStrategy : IStorageStrategy
     }
 
     /// <summary>
-    /// 通过 WebSocket 从远程客户端读取文件。
-    /// 流程：发送 download_request → 接收二进制数据帧（经由 PendingDownloadStreams）→ 等待 download_complete。
+    /// 通过 WebSocket 从远程客户端流式读取文件。
+    /// 流程：注册 WsDownloadSession（有界 Pipe）→ 发送 download_request →
+    /// 仅等待首块数据到达（或 0 字节完成 / 错误）→ 立即返回 WsDownloadStream 边收边发。
     /// </summary>
     public async Task<Stream> ReadAsync(string path)
     {
-        if (!_connectionManager.TryPickClientForPath(path, out var client))
+        if (!_connectionManager.TryPickClientForPath(path, out var client) || client == null)
         {
             throw new InvalidOperationException($"No available WS client for path: {path}");
         }
 
         var requestId = Guid.NewGuid().ToString();
         var ws = client.WebSocket;
-        var stream = new MemoryStream();
+        var session = new WsDownloadSession(client.ClientId, requestId);
 
-        _logger.LogDebug("WS storage read: client={ClientId}, path={Path}, requestId={RequestId}",
+        _logger.LogDebug("WS storage streaming read: client={ClientId}, path={Path}, requestId={RequestId}",
             client.ClientId, path, requestId);
 
-        // 注册下载流，让中间件把二进制帧写入这里
-        WebSocketHandlerMiddleware.PendingDownloadStreams[requestId] = stream;
-
-        // 发送 download_request
-        await WebSocketHandlerMiddleware.SendJsonAsync(ws, new
-        {
-            type = "download_request",
-            requestId,
-            path
-        });
-
-        // 等待 download_complete（通过 PendingResponses）
-        var completeTcs = new TaskCompletionSource<JsonDocument>();
-        WebSocketHandlerMiddleware.PendingResponses[requestId] = completeTcs;
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(OperationTimeoutSeconds));
+        WebSocketHandlerMiddleware.PendingDownloads[requestId] = session;
 
         try
         {
-            cts.Token.Register(() => completeTcs.TrySetCanceled());
-            var completeDoc = await completeTcs.Task;
-            var responseType = completeDoc.RootElement.TryGetProperty("type", out var tp) ? tp.GetString() : "";
-
-            if (responseType == "download_error")
+            await WebSocketHandlerMiddleware.SendJsonAsync(ws, new
             {
-                var errMsg = completeDoc.RootElement.TryGetProperty("message", out var msg)
-                    ? msg.GetString() : "Unknown error";
-                throw new InvalidOperationException($"WS download failed: {errMsg}");
-            }
+                type = "download_request",
+                requestId,
+                path
+            });
+
+            // 仅等待首块数据、0 字节完成或错误响应，避免整文件缓冲后再返回
+            await session.FirstDataOrTerminalTcs.Task
+                .WaitAsync(TimeSpan.FromSeconds(FirstChunkTimeoutSeconds));
         }
-        catch (TaskCanceledException)
+        catch (TimeoutException)
         {
-            throw new TimeoutException("Timeout waiting for download from WS client");
+            WebSocketHandlerMiddleware.PendingDownloads.TryRemove(
+                new KeyValuePair<string, WsDownloadSession>(requestId, session));
+            session.CancelByReader();
+            throw new TimeoutException("Timeout waiting for download start from WS client");
         }
-        finally
+        catch
         {
-            WebSocketHandlerMiddleware.PendingDownloadStreams.TryRemove(requestId, out _);
-            WebSocketHandlerMiddleware.PendingResponses.TryRemove(requestId, out _);
+            WebSocketHandlerMiddleware.PendingDownloads.TryRemove(
+                new KeyValuePair<string, WsDownloadSession>(requestId, session));
+            session.CancelByReader();
+            throw;
         }
 
-        stream.Position = 0;
-        return stream;
+        return new WsDownloadStream(session);
     }
 
     /// <summary>

@@ -27,6 +27,7 @@ public class WsFileStorageClient : IFileStorageClient, IAsyncDisposable
     private Timer? _heartbeatTimer;
     private CancellationTokenSource _disconnectCts = new();
     private readonly SemaphoreSlim _connectLock = new(1, 1);
+    private readonly SemaphoreSlim _sendLock = new(1, 1);
     private Task? _receiveLoopTask;
     private bool _disposed;
 
@@ -278,7 +279,11 @@ public class WsFileStorageClient : IFileStorageClient, IAsyncDisposable
                     break;
 
                 case "download_request":
-                    await HandleDownloadRequest(doc);
+                    // 必须先同步提取字段，再派发到后台任务（避免 using var doc 提前释放）
+                    var downloadPath = doc.RootElement.TryGetProperty("path", out var pathProp)
+                        ? pathProp.GetString() ?? string.Empty
+                        : string.Empty;
+                    _ = Task.Run(() => HandleDownloadRequestAsync(requestId, downloadPath));
                     break;
 
                 case "delete_request":
@@ -416,13 +421,10 @@ public class WsFileStorageClient : IFileStorageClient, IAsyncDisposable
 
     /// <summary>
     /// 处理下载请求（服务端请求下载文件）。
-    /// 读取本地文件，通过二进制帧发送回去。
+    /// 在后台任务中流式读取本地文件，逐块通过二进制帧发送，避免整文件读入内存或阻塞 ReceiveLoop。
     /// </summary>
-    private async Task HandleDownloadRequest(JsonDocument doc)
+    private async Task HandleDownloadRequestAsync(string requestId, string path)
     {
-        var requestId = doc.RootElement.GetProperty("requestId").GetString() ?? string.Empty;
-        var path = doc.RootElement.GetProperty("path").GetString() ?? string.Empty;
-
         try
         {
             var safePath = GetSafePath(path);
@@ -440,21 +442,30 @@ public class WsFileStorageClient : IFileStorageClient, IAsyncDisposable
                 return;
             }
 
-            var fileBytes = await File.ReadAllBytesAsync(safePath);
             var requestGuid = Guid.Parse(requestId);
-            const int chunkSize = 64 * 1024;
-            var totalChunks = (int)Math.Ceiling((double)fileBytes.Length / chunkSize);
+            const int chunkSize = WsBinaryFrame.ChunkSize;
+            var buffer = new byte[chunkSize];
 
-            // 分块发送文件数据
-            for (int i = 0; i < totalChunks; i++)
+            await using var fileStream = new FileStream(
+                safePath,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.Read,
+                chunkSize,
+                FileOptions.Asynchronous | FileOptions.SequentialScan);
+
+            var fileLength = fileStream.Length;
+            var totalChunks = fileLength > 0
+                ? (int)((fileLength + chunkSize - 1) / chunkSize)
+                : 0;
+
+            int chunkIndex = 0;
+            int bytesRead;
+            while ((bytesRead = await fileStream.ReadAsync(buffer.AsMemory(0, chunkSize), _disconnectCts.Token)) > 0)
             {
-                var offset = i * chunkSize;
-                var size = Math.Min(chunkSize, fileBytes.Length - offset);
-                var chunk = new byte[size];
-                Array.Copy(fileBytes, offset, chunk, 0, size);
-
-                var frame = WsBinaryFrame.BuildFrame(requestGuid, i, totalChunks, chunk, chunk.Length);
-                await _webSocket!.SendAsync(new ArraySegment<byte>(frame), WebSocketMessageType.Binary, true, _disconnectCts.Token);
+                var frame = WsBinaryFrame.BuildFrame(requestGuid, chunkIndex, totalChunks, buffer, bytesRead);
+                await SendBinaryAsync(frame);
+                chunkIndex++;
             }
 
             // 发送完成通知
@@ -466,17 +477,39 @@ public class WsFileStorageClient : IFileStorageClient, IAsyncDisposable
             }, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase });
             await SendTextAsync(completeJson);
         }
+        catch (OperationCanceledException)
+        {
+            // 连接关闭/取消，静默退出
+        }
+        catch (WebSocketException)
+        {
+            // WebSocket 已断开，静默退出
+        }
+        catch (WsClientException)
+        {
+            // 客户端已断开，静默退出
+        }
         catch (Exception ex)
         {
-            var errorJson = JsonSerializer.Serialize(new
+            try
             {
-                type = "download_error",
-                requestId,
-                timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
-                code = 500,
-                message = ex.Message,
-            }, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase });
-            await SendTextAsync(errorJson);
+                if (_webSocket?.State == WebSocketState.Open && !_disconnectCts.IsCancellationRequested)
+                {
+                    var errorJson = JsonSerializer.Serialize(new
+                    {
+                        type = "download_error",
+                        requestId,
+                        timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+                        code = 500,
+                        message = ex.Message,
+                    }, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase });
+                    await SendTextAsync(errorJson);
+                }
+            }
+            catch
+            {
+                // 忽略错误通知发送失败
+            }
         }
     }
 
@@ -576,34 +609,50 @@ public class WsFileStorageClient : IFileStorageClient, IAsyncDisposable
     }
 
     /// <summary>
-    /// 发送文本消息
+    /// 发送文本消息（串行化保护，防止与后台下载/心跳并发 SendAsync）
     /// </summary>
     private async Task SendTextAsync(string text)
     {
-        if (_webSocket?.State != WebSocketState.Open)
-            throw new WsClientException("WebSocket is not connected");
-
         var bytes = Encoding.UTF8.GetBytes(text);
-        await _webSocket.SendAsync(
-            new ArraySegment<byte>(bytes),
-            WebSocketMessageType.Text,
-            true,
-            _disconnectCts.Token);
+        await _sendLock.WaitAsync(_disconnectCts.Token);
+        try
+        {
+            if (_webSocket?.State != WebSocketState.Open)
+                throw new WsClientException("WebSocket is not connected");
+
+            await _webSocket.SendAsync(
+                new ArraySegment<byte>(bytes),
+                WebSocketMessageType.Text,
+                true,
+                _disconnectCts.Token);
+        }
+        finally
+        {
+            _sendLock.Release();
+        }
     }
 
     /// <summary>
-    /// 发送二进制消息
+    /// 发送二进制消息（串行化保护，防止与后台下载/心跳并发 SendAsync）
     /// </summary>
     private async Task SendBinaryAsync(byte[] data)
     {
-        if (_webSocket?.State != WebSocketState.Open)
-            throw new WsClientException("WebSocket is not connected");
+        await _sendLock.WaitAsync(_disconnectCts.Token);
+        try
+        {
+            if (_webSocket?.State != WebSocketState.Open)
+                throw new WsClientException("WebSocket is not connected");
 
-        await _webSocket.SendAsync(
-            new ArraySegment<byte>(data),
-            WebSocketMessageType.Binary,
-            true,
-            _disconnectCts.Token);
+            await _webSocket.SendAsync(
+                new ArraySegment<byte>(data),
+                WebSocketMessageType.Binary,
+                true,
+                _disconnectCts.Token);
+        }
+        finally
+        {
+            _sendLock.Release();
+        }
     }
 
     /// <summary>
@@ -862,6 +911,7 @@ public class WsFileStorageClient : IFileStorageClient, IAsyncDisposable
         _heartbeatTimer?.Dispose();
         _disconnectCts.Dispose();
         _connectLock.Dispose();
+        _sendLock.Dispose();
         _webSocket?.Dispose();
         GC.SuppressFinalize(this);
     }

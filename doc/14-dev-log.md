@@ -496,6 +496,43 @@ if (string.IsNullOrEmpty(key) && context.Request.HasFormContentType)
 - 至此服务器上 **7000 / 7100 都只监听回环**，公网入口仅剩 443（Nginx），云安全组可关闭 7000 / 7100 入站规则。
 - WS 节点上的 `client-secret` 明文按"内网机没必要"的约定保持现状。
 
+---
+
+## 2026-12-29
+
+**记录范围**：WS 下载链路端到端流式改造（零新组件、不改线上 WS 协议格式）
+**提交**：feat(ws): 流式化 WS 文件下载链路并修复解密流部分读与分片帧问题
+
+### 一、背景
+
+原 WS 下载为两段串行全量缓冲：WS 节点 `File.ReadAllBytesAsync` 整文件读入内存 → 网关 `PendingDownloadStreams`（`MemoryStream`）收齐 `download_complete` 后才返回 → 网页下载 `Download.cshtml.cs` 再次 `MemoryStream.ToArray()`，导致大文件首字节延迟翻倍、内存开销大且受 30s 整文件硬超时限制；同时网关未处理分片二进制帧、两端 `WebSocket.SendAsync` 缺串行锁、`AesGcmDecryptStream` 在非 Seek 流上存在部分读截断风险。
+
+### 二、改动要点
+
+1. **`AesGcmDecryptStream`（`FileUploadServer.Infrastructure/Encryption/AesGcmChunkedStream.cs`）**：
+   - 新增 `leaveOpen` 参数（默认 `true` 保持对 `KeyRotationService`/`EncryptionCommands` 兼容），`Dispose`/`DisposeAsync` 在 `!leaveOpen` 时释放底层流。
+   - 新增 `ReadExactOrEof` / `ReadExactOrEofAsync` 修复非 Seek 流（如 `PipeReader.AsStream()`）部分读导致的头/Nonce 截断；Nonce 遇 `0 < read < 12` 显式抛 `CryptographicException`。
+   - 实现真正异步 `ReadAsync` 重写，避免 `PipeReader.AsStream()` 同步阻塞线程池。
+2. **网关流式会话与并发安全（`FileUploadServer.Web/Services/WsDownloadSession.cs`、`Middleware/WebSocketHandlerMiddleware.cs`）**：
+   - 用 `PendingDownloads`（`WsDownloadSession`：有界 `Pipe` 4MB/2MB 背压、60s 背压超时、`FirstDataOrTerminalTcs` 在 `FlushAsync` 前触发防首块死锁）替代 `PendingDownloadStreams`（`MemoryStream`）。
+   - `WsDownloadStream` 提供 60s 单次读空闲超时，连续传输大文件不误超时，提前 `Dispose` 自动从字典清理并解除写端背压。
+   - 新增 `AccumulateBinaryFrame` 修复服务端二进制帧分片丢弃（单片完整帧走零拷贝快路径）。
+   - `SendJsonAsync` / `SendBinaryAsync` 经 `ConditionalWeakTable<WebSocket, SemaphoreSlim>` 按连接串行化 `SendAsync`。
+   - `download_error`（404）映射为 `FileNotFoundException`；断开连接时清理该客户端挂起的 `PendingDownloads`。
+3. **存储策略与下载入口（`WsStorageStrategy.cs`、`FileDownloadService.cs`、`Download.cshtml.cs`、`PublicFileMiddleware.cs`）**：
+   - `WsStorageStrategy.ReadAsync` 改为仅等待首块数据/0 字节完成/错误（`FirstChunkTimeoutSeconds = 30s`），立刻返回 `WsDownloadStream`。
+   - `FileDownloadService.OpenDecryptedStreamAsync` 使用 `using var scope` 管理作用域，并以 `leaveOpen: false` 构造 `AesGcmDecryptStream`。
+   - `Download.cshtml.cs` 删除 `MemoryStream.ToArray()`，直接返回流式 `File(sourceStream, ...)`。
+   - `PublicFileMiddleware` 将 `ETag`/`If-None-Match` 304 判定提前至 `OpenDecryptedStreamAsync` 之前，并用 `await using (fileStream)` 托管整个响应写出过程，传递 `context.RequestAborted`。
+4. **WS 存储节点（`FileUploadServer.WsClient/WsFileStorageClient.cs`）**：
+   - 新增 `_sendLock` 串行化 `SendTextAsync`/`SendBinaryAsync` 并在 `DisposeAsync` 释放。
+   - `download_request` 先同步提取 `requestId`/`path`，再通过 `Task.Run` 异步执行，不阻塞 `ReceiveLoopAsync`。
+   - `HandleDownloadRequestAsync` 改用流式 `FileStream` 复用 64KB 缓冲区边读边发，兼容 0 字节文件与断线取消。
+5. **单元测试（`FileUploadServer.Tests/Web/StreamingDownloadTests.cs`）**：
+   - 覆盖 `AesGcmDecryptStream` 在非 Seek、13/17 字节不规则切分流上的空/小/整块/多块（>2MB）解密与 `leaveOpen` 行为；
+   - 覆盖 `WsDownloadSession`/`WsDownloadStream` 首块即读、404、0 字节、中途断连错误传播、提前释放解除背压；
+   - 覆盖 `AccumulateBinaryFrame` 跨缓冲区 64KB+24B 分片重组与零拷贝快路径。
+
 ## 关联文档
 
 - [01-architecture.md](01-architecture.md) — 架构总览

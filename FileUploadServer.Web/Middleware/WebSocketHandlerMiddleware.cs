@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Net.WebSockets;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using FileUploadServer.Core.Interfaces;
@@ -26,6 +27,12 @@ public class WebSocketHandlerMiddleware
     /// <summary>默认文件块大小（64KB）。</summary>
     private const int DefaultChunkSize = 64 * 1024;
 
+    /// <summary>二进制帧累积缓冲区缩容阈值（2MB）。</summary>
+    private const int BinaryAccumulatorShrinkThreshold = 2 * 1024 * 1024;
+
+    /// <summary>按 WebSocket 连接串行化 SendAsync，避免并发发送触发异常。</summary>
+    private static readonly ConditionalWeakTable<WebSocket, SemaphoreSlim> SendLocks = new();
+
     /// <summary>待处理上传映射表（requestId → PendingUpload）。</summary>
     private static readonly ConcurrentDictionary<string, PendingUpload> PendingUploads = new();
 
@@ -33,9 +40,9 @@ public class WebSocketHandlerMiddleware
     /// 用于 WsStorageStrategy 等待 WS 客户端的响应消息，避免与中间件 ReceiveLoop 竞争读取。
     public static readonly ConcurrentDictionary<string, TaskCompletionSource<JsonDocument>> PendingResponses = new();
 
-    /// <summary>待处理下载流映射表（requestId → MemoryStream）。</summary>
-    /// 用于 WsStorageStrategy.ReadAsync 接收二进制帧数据，避免与中间件 ReceiveLoop 竞争。
-    public static readonly ConcurrentDictionary<string, MemoryStream> PendingDownloadStreams = new();
+    /// <summary>待处理流式下载会话映射表（requestId → WsDownloadSession）。</summary>
+    /// 用于 WsStorageStrategy.ReadAsync 经有界 Pipe 边收边发，避免整文件缓冲进 MemoryStream。
+    public static readonly ConcurrentDictionary<string, WsDownloadSession> PendingDownloads = new();
 
     public WebSocketHandlerMiddleware(RequestDelegate next, ILogger<WebSocketHandlerMiddleware> logger)
     {
@@ -177,6 +184,19 @@ public class WebSocketHandlerMiddleware
                 }
             }
 
+            // 清理该客户端相关的待处理下载会话
+            var pendingDownloadKeys = PendingDownloads
+                .Where(kvp => kvp.Value.ClientId == clientId)
+                .Select(kvp => kvp.Key)
+                .ToList();
+            foreach (var key in pendingDownloadKeys)
+            {
+                if (PendingDownloads.TryRemove(key, out var session))
+                {
+                    await session.FailAsync(new IOException($"WS client {clientId} disconnected during download"));
+                }
+            }
+
             _logger.LogInformation("WebSocket client {ClientId} disconnected", clientId);
         }
     }
@@ -195,8 +215,10 @@ public class WebSocketHandlerMiddleware
     {
         var buffer = new byte[DefaultChunkSize + BinaryFrameHeaderSize];
         var jsonAccumulator = new List<byte>();
+        using var binaryAccumulator = new MemoryStream();
+        var disconnectToken = connectionManager.GetConnection(clientId)?.DisconnectCts.Token ?? CancellationToken.None;
 
-        while (webSocket.State == WebSocketState.Open && !connectionManager.GetConnection(clientId)?.DisconnectCts.IsCancellationRequested == true)
+        while (webSocket.State == WebSocketState.Open && !disconnectToken.IsCancellationRequested)
         {
             WebSocketReceiveResult receiveResult;
             try
@@ -237,7 +259,22 @@ public class WebSocketHandlerMiddleware
                 }
                 else if (receiveResult.MessageType == WebSocketMessageType.Binary)
                 {
-                    await ProcessBinaryFrameAsync(buffer, receiveResult, clientId);
+                    var completeFrame = AccumulateBinaryFrame(
+                        buffer.AsMemory(0, receiveResult.Count),
+                        receiveResult.EndOfMessage,
+                        binaryAccumulator);
+                    if (completeFrame.HasValue)
+                    {
+                        await ProcessBinaryFrameAsync(completeFrame.Value, clientId, disconnectToken);
+                        if (binaryAccumulator.Length > 0)
+                        {
+                            binaryAccumulator.SetLength(0);
+                            if (binaryAccumulator.Capacity > BinaryAccumulatorShrinkThreshold)
+                            {
+                                binaryAccumulator.Capacity = 0;
+                            }
+                        }
+                    }
                 }
             }
             catch (Exception ex)
@@ -245,6 +282,33 @@ public class WebSocketHandlerMiddleware
                 _logger.LogError(ex, "Error handling message from client {ClientId}", clientId);
             }
         }
+    }
+
+    /// <summary>
+    /// 累积分片的二进制帧；完整帧到达时返回只读内存视图，否则返回 null。
+    /// 单片完整帧直接走零拷贝快路径。
+    /// </summary>
+    public static ReadOnlyMemory<byte>? AccumulateBinaryFrame(
+        ReadOnlyMemory<byte> segment, bool endOfMessage, MemoryStream accumulator)
+    {
+        if (endOfMessage && accumulator.Length == 0)
+        {
+            return segment;
+        }
+
+        if (!segment.IsEmpty)
+        {
+            accumulator.Write(segment.Span);
+        }
+
+        if (!endOfMessage)
+        {
+            return null;
+        }
+
+        return accumulator.TryGetBuffer(out var bufferSegment)
+            ? bufferSegment.AsMemory()
+            : accumulator.ToArray();
     }
 
     /// <summary>
@@ -307,6 +371,37 @@ public class WebSocketHandlerMiddleware
             connectionManager.UpdateHeartbeat(clientId);
         }
 
+        // WS 流式下载终止消息：完成或失败对应 Pipe 会话
+        if (requestId != null && PendingDownloads.ContainsKey(requestId))
+        {
+            if (messageType == "download_complete")
+            {
+                if (PendingDownloads.TryRemove(requestId, out var completedSession))
+                {
+                    await completedSession.CompleteSuccessAsync();
+                }
+                return;
+            }
+
+            if (messageType == "download_error")
+            {
+                if (PendingDownloads.TryRemove(requestId, out var failedSession))
+                {
+                    var code = root.TryGetProperty("code", out var codeProp) && codeProp.TryGetInt32(out var parsedCode)
+                        ? parsedCode
+                        : 500;
+                    var errMsg = root.TryGetProperty("message", out var msgProp)
+                        ? msgProp.GetString() ?? "Unknown error"
+                        : "Unknown error";
+                    Exception ex = code == 404
+                        ? new FileNotFoundException(errMsg)
+                        : new InvalidOperationException($"WS download failed: {errMsg}");
+                    await failedSession.FailAsync(ex);
+                }
+                return;
+            }
+        }
+
         // WS策略响应消息：完成等待中的 TaskCompletionSource
         if (requestId != null && PendingResponses.TryRemove(requestId, out var tcs))
         {
@@ -355,43 +450,37 @@ public class WebSocketHandlerMiddleware
     }
 
     /// <summary>
-    /// 处理二进制帧：解析帧头并写入对应的待处理上传。
+    /// 处理完整二进制帧：解析帧头并写入对应的流式下载会话或待处理上传。
     /// </summary>
     private async Task ProcessBinaryFrameAsync(
-        byte[] buffer, WebSocketReceiveResult receiveResult, string clientId)
+        ReadOnlyMemory<byte> frameData, string clientId, CancellationToken disconnectToken)
     {
         // 二进制帧格式：[requestId (16B)] [chunkIndex (4B BE)] [totalChunks (4B BE)] [payload]
-        if (!receiveResult.EndOfMessage)
+        if (frameData.Length < BinaryFrameHeaderSize)
         {
-            _logger.LogWarning("Fragmented binary frame from client {ClientId}, not yet supported", clientId);
+            _logger.LogWarning("Binary frame too small ({Size} bytes) from client {ClientId}", frameData.Length, clientId);
             return;
         }
 
-        var frameData = new ArraySegment<byte>(buffer, 0, receiveResult.Count);
-        if (frameData.Count < BinaryFrameHeaderSize)
-        {
-            _logger.LogWarning("Binary frame too small ({Size} bytes) from client {ClientId}", frameData.Count, clientId);
-            return;
-        }
+        var headerSpan = frameData.Span;
+        var requestId = new Guid(headerSpan[..16]);
+        var chunkIndex = ReadBigEndianUInt32(headerSpan.Slice(16, 4));
+        var totalChunks = ReadBigEndianUInt32(headerSpan.Slice(20, 4));
 
-        var requestId = new Guid(frameData.AsSpan(0, 16));
-        var chunkIndex = ReadBigEndianUInt32(frameData.AsSpan(16, 4));
-        var totalChunks = ReadBigEndianUInt32(frameData.AsSpan(20, 4));
-
-        var payload = frameData.Count > BinaryFrameHeaderSize
-            ? frameData[BinaryFrameHeaderSize..].ToArray()
-            : Array.Empty<byte>();
+        var payload = frameData.Length > BinaryFrameHeaderSize
+            ? frameData[BinaryFrameHeaderSize..]
+            : ReadOnlyMemory<byte>.Empty;
 
         var requestIdStr = requestId.ToString();
 
-        // 优先检查 PendingDownloadStreams（WS 下载响应）
-        if (PendingDownloadStreams.TryGetValue(requestIdStr, out var downloadStream))
+        // 优先检查 PendingDownloads（WS 流式下载响应）
+        if (PendingDownloads.TryGetValue(requestIdStr, out var downloadSession))
         {
-            await downloadStream.WriteAsync(payload);
+            await downloadSession.WriteChunkAsync(payload, disconnectToken);
         }
         else if (PendingUploads.TryGetValue(requestIdStr, out var pending))
         {
-            await pending.WriteChunkAsync(chunkIndex, payload, totalChunks);
+            await pending.WriteChunkAsync(chunkIndex, payload.ToArray(), totalChunks);
         }
         else
         {
@@ -405,22 +494,47 @@ public class WebSocketHandlerMiddleware
         return (uint)(bytes[0] << 24 | bytes[1] << 16 | bytes[2] << 8 | bytes[3]);
     }
 
-    /// <summary>发送 JSON 对象作为文本帧到 WebSocket。</summary>
+    private static SemaphoreSlim GetSendLock(WebSocket webSocket) =>
+        SendLocks.GetValue(webSocket, static _ => new SemaphoreSlim(1, 1));
+
+    /// <summary>发送 JSON 对象作为文本帧到 WebSocket（按连接串行化）。</summary>
     public static async Task SendJsonAsync(WebSocket webSocket, object message)
     {
         if (webSocket.State != WebSocketState.Open) return;
         var json = JsonSerializer.Serialize(message);
         var bytes = Encoding.UTF8.GetBytes(json);
-        await webSocket.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, CancellationToken.None);
+        var sendLock = GetSendLock(webSocket);
+        await sendLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (webSocket.State != WebSocketState.Open) return;
+            await webSocket.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, CancellationToken.None)
+                .ConfigureAwait(false);
+        }
+        finally
+        {
+            sendLock.Release();
+        }
     }
 
-    /// <summary>发送二进制数据帧到 WebSocket。</summary>
+    /// <summary>发送二进制数据帧到 WebSocket（按连接串行化）。</summary>
     public static async Task SendBinaryAsync(
         WebSocket webSocket, Guid requestId, uint chunkIndex, uint totalChunks, byte[] data)
     {
         if (webSocket.State != WebSocketState.Open) return;
         var frame = BuildBinaryFrame(requestId, chunkIndex, totalChunks, data);
-        await webSocket.SendAsync(new ArraySegment<byte>(frame), WebSocketMessageType.Binary, true, CancellationToken.None);
+        var sendLock = GetSendLock(webSocket);
+        await sendLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (webSocket.State != WebSocketState.Open) return;
+            await webSocket.SendAsync(new ArraySegment<byte>(frame), WebSocketMessageType.Binary, true, CancellationToken.None)
+                .ConfigureAwait(false);
+        }
+        finally
+        {
+            sendLock.Release();
+        }
     }
 
     /// <summary>构建二进制帧：[requestId(16)] [chunkIndex(4 BE)] [totalChunks(4 BE)] [data]。</summary>

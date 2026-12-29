@@ -39,15 +39,15 @@ public class FileDownloadService
     public async Task<Stream> OpenDecryptedStreamAsync(FileItem file)
     {
         Stream rawStream;
+        using var scope = _scopeFactory.CreateScope();
 
         if (file.StorageMode == "WebSocket" && !string.IsNullOrEmpty(file.ClientId))
         {
             // WsStorageStrategy 是 scoped，经 scopeFactory 获取
-            var wsStrategy = _scopeFactory.CreateScope()
-                .ServiceProvider.GetRequiredService<WsStorageStrategy>();
+            var wsStrategy = scope.ServiceProvider.GetRequiredService<WsStorageStrategy>();
             var remotePath = file.StoragePath ?? file.FileName;
             rawStream = await wsStrategy.ReadAsync(remotePath);
-            _logger.LogDebug("从 WS 客户端读取文件: {ClientId}, {Path}", file.ClientId, remotePath);
+            _logger.LogDebug("从 WS 客户端流式读取文件: {ClientId}, {Path}", file.ClientId, remotePath);
         }
         else
         {
@@ -59,7 +59,7 @@ public class FileDownloadService
             }
             rawStream = new FileStream(
                 filePath, FileMode.Open, FileAccess.Read, FileShare.Read,
-                65536, FileOptions.SequentialScan);
+                65536, FileOptions.Asynchronous | FileOptions.SequentialScan);
             _logger.LogDebug("从本地磁盘读取文件: {FilePath}", filePath);
         }
 
@@ -67,7 +67,7 @@ public class FileDownloadService
         IKeyProvider? keyProvider = null;
         try
         {
-            keyProvider = _scopeFactory.CreateScope().ServiceProvider.GetService<IKeyProvider>();
+            keyProvider = scope.ServiceProvider.GetService<IKeyProvider>();
         }
         catch
         {
@@ -78,7 +78,15 @@ public class FileDownloadService
             keyProvider.SupportsKeyVersion(file.KeyVersion))
         {
             _logger.LogDebug("透明解密下载: {FileName} (KeyVer={KeyVer})", file.FileName, file.KeyVersion);
-            return new AesGcmDecryptStream(rawStream, keyProvider);
+            try
+            {
+                return new AesGcmDecryptStream(rawStream, keyProvider, leaveOpen: false);
+            }
+            catch
+            {
+                await rawStream.DisposeAsync();
+                throw;
+            }
         }
 
         return rawStream;
