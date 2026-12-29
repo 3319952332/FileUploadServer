@@ -4,6 +4,8 @@ using FileUploadServer.Core.Interfaces;
 using FileUploadServer.Infrastructure.Encryption;
 using FileUploadServer.Web.Middleware;
 using FileUploadServer.Web.Services;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace FileUploadServer.Tests.Web;
 
@@ -254,6 +256,96 @@ public class StreamingDownloadTests
         Assert.Equal(frame, result.Value.ToArray());
     }
 
+    // ------------------------------------------------------------ KeyProvider defensive copy regression
+
+    [Fact]
+    public void KeyProvider_GetMasterKey_ReturnsDefensiveCopy_ClearingDoesNotMutateSingleton()
+    {
+        var tempKeyFile = Path.Combine(Path.GetTempPath(), $"fus-test-key-{Guid.NewGuid():N}.key");
+        try
+        {
+            var expectedKey = RandomNumberGenerator.GetBytes(32);
+            File.WriteAllText(tempKeyFile, Convert.ToBase64String(expectedKey));
+
+            var config = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["Encryption:KeyFilePath"] = tempKeyFile,
+                })
+                .Build();
+
+            var provider = new KeyProvider(config, NullLogger<KeyProvider>.Instance);
+
+            var copy = provider.GetMasterKey(1);
+            Assert.Equal(expectedKey, copy);
+
+            Array.Clear(copy, 0, copy.Length);
+
+            var afterClear = provider.GetMasterKey(1);
+            Assert.Equal(expectedKey, afterClear);
+            Assert.Contains(afterClear, b => b != 0);
+        }
+        finally
+        {
+            if (File.Exists(tempKeyFile)) File.Delete(tempKeyFile);
+        }
+    }
+
+    [Fact]
+    public async Task KeyProvider_WithAesGcmDecryptStream_MultipleSequentialDecrypts_PreservesMasterKey()
+    {
+        var tempKeyFile = Path.Combine(Path.GetTempPath(), $"fus-test-key-{Guid.NewGuid():N}.key");
+        try
+        {
+            var expectedKey = RandomNumberGenerator.GetBytes(32);
+            File.WriteAllText(tempKeyFile, Convert.ToBase64String(expectedKey));
+
+            var config = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["Encryption:KeyFilePath"] = tempKeyFile,
+                })
+                .Build();
+
+            var provider = new KeyProvider(config, NullLogger<KeyProvider>.Instance);
+            var plaintext = RandomNumberGenerator.GetBytes(64 * 1024 + 37);
+            var ciphertext = EncryptBytes(plaintext, provider.GetMasterKey(1));
+
+            // 1. Dispose()
+            using (var ms1 = new MemoryStream(ciphertext))
+            using (var dec1 = new AesGcmDecryptStream(ms1, provider))
+            using (var out1 = new MemoryStream())
+            {
+                dec1.CopyTo(out1);
+                Assert.Equal(plaintext, out1.ToArray());
+            }
+
+            // 2. DisposeAsync()
+            await using (var ms2 = new MemoryStream(ciphertext))
+            await using (var dec2 = new AesGcmDecryptStream(ms2, provider, leaveOpen: false))
+            using (var out2 = new MemoryStream())
+            {
+                await dec2.CopyToAsync(out2);
+                Assert.Equal(plaintext, out2.ToArray());
+            }
+
+            // 3. Third decrypt still uses intact master key
+            await using (var ms3 = new MemoryStream(ciphertext))
+            await using (var dec3 = new AesGcmDecryptStream(ms3, provider, leaveOpen: false))
+            using (var out3 = new MemoryStream())
+            {
+                await dec3.CopyToAsync(out3);
+                Assert.Equal(plaintext, out3.ToArray());
+            }
+
+            Assert.Equal(expectedKey, provider.GetMasterKey(1));
+        }
+        finally
+        {
+            if (File.Exists(tempKeyFile)) File.Delete(tempKeyFile);
+        }
+    }
+
     // ------------------------------------------------------------ Helpers
 
     private sealed class FakeKeyProvider : IKeyProvider
@@ -263,14 +355,14 @@ public class StreamingDownloadTests
 
         public FakeKeyProvider(byte[] masterKey, ushort keyVersion)
         {
-            _masterKey = masterKey;
+            _masterKey = (byte[])masterKey.Clone();
             _keyVersion = keyVersion;
         }
 
         public ushort CurrentKeyVersion => _keyVersion;
-        public byte[] GetMasterKey() => _masterKey;
+        public byte[] GetMasterKey() => (byte[])_masterKey.Clone();
         public byte[] GetMasterKey(ushort version) =>
-            version == _keyVersion ? _masterKey : throw new KeyNotFoundException($"Unknown key version {version}");
+            version == _keyVersion ? (byte[])_masterKey.Clone() : throw new KeyNotFoundException($"Unknown key version {version}");
         public bool SupportsKeyVersion(ushort version) => version == _keyVersion;
         public byte[] RotateKey(ushort newVersion) => throw new NotSupportedException();
     }

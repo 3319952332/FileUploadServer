@@ -3,14 +3,14 @@
 > 创建：2026-08-02 | 最近更新：2026-10-01 | 关联：[01-architecture.md](01-architecture.md)、[11-deployment.md](11-deployment.md)、[13-mcp-baseline.md](13-mcp-baseline.md)、[14-dev-log.md](14-dev-log.md)
 
 ## 目录
-1. [历史 Bug（8 项）](#1-历史-bug8-项)
+1. [历史 Bug（9 项）](#1-历史-bug9-项)
 2. [MCP 开发踩坑（7 项）](#2-mcp-开发踩坑7-项)
 3. [部署踩坑（7 项）](#3-部署踩坑7-项)
 4. [公开访问排查踩坑（7 项）](#4-公开访问排查踩坑7-项)
 5. [运维/密钥管理踩坑](#5-运维密钥管理踩坑)
 6. [教训总结](#6-教训总结)
 
-## 1. 历史 Bug（8 项）
+## 1. 历史 Bug（9 项）
 
 ### Bug #1：KeyProvider.chmod 进程死锁
 
@@ -201,6 +201,20 @@ System.IO.File.SetUnixFileMode(filePath,
   1. 边界值（特别是 `0`）必须有显式语义，不能"自然形成"。一个 API 的同一参数在 Create 和 Renew 两个端点表现不一致是高危信号。
   2. 续期接口（RenewKey）已经踩过这个坑：`if (expireMinutes <= 0 || ...)`，但创建接口（CreateKey）漏掉了同样的检查。
   3. 涉及安全/凭据的接口变更应该跑"边界用例矩阵"（0 / 负数 / 极小值 / Int.MaxValue / NaN），不能用 happy-path 测过就发布。
+
+---
+
+### Bug #9：`KeyProvider.GetMasterKey()` 返回单例引用被 `AesGcmDecryptStream.Dispose()` 清零
+
+- **严重程度**：Critical（导致主密钥在进程内存中退化为 32 字节全零，重启后首请求解密失败且所有新上传文件实际用全零密钥加密）
+- **发现阶段**：2026-12-29 流式下载上线后首请求 E2E 验证
+- **症状**：网关重启后第 1 个下载请求（`id=452`）报 `Decryption failed at chunk 1: authentication tag mismatch`，但随后第 2 次及后续所有下载（`id=448`/`532`/`525`/`510`/`453`/`452` 重试）全部 200 成功。
+- **根因**：`KeyProvider` 为全局单例，但 `GetMasterKey()` 直接返回内部 `_masterKey` 数组引用（未拷贝）；`AesGcmDecryptStream.Dispose()` / `DisposeAsync()` 释放时调用 `Array.Clear(_masterKey, 0, _masterKey.Length)`，直接把单例内存里的主密钥清零为 32 个 `0x00`。盘点发现本地 `wsdata` 中 **367/369** 个文件、腾讯云 `uploads` 中 **4/4** 个文件实际都是用全零密钥加密的，仅 **2** 个文件使用了真实 `encryption.key`。
+- **修复**：
+  1. `KeyProvider.GetMasterKey()` 返回 `(byte[])_masterKey.Clone()` / `(byte[])historicalKey.Clone()`，`RegisterHistoricalKey()` 也存储拷贝；`AesGcmEncryptStream` 构造时保存副本并在 `Dispose()` 中清零自身副本。
+  2. 新增回归单元测试：`KeyProvider_GetMasterKey_ReturnsDefensiveCopy_ClearingDoesNotMutateSingleton`、`KeyProvider_WithAesGcmDecryptStream_MultipleSequentialDecrypts_PreservesMasterKey`。
+  3. 维护窗口停服全量备份后，用 Python 脚本在内存中读取真实 `encryption.key`，将 `wsdata`（367 个）与云端 `uploads`（4 个）全零密钥密文逐块解密计算明文 SHA256、以新随机 nonce 用真实密钥重加密、全量回读校验 SHA256 后原子替换。
+- **教训**：单例敏感数组绝不能裸露内部引用给外部调用方；涉及 `Array.Clear` 内存擦除的组件必须配合防御性拷贝。
 
 ---
 

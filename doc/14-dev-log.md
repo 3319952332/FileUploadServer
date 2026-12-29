@@ -533,6 +533,12 @@ if (string.IsNullOrEmpty(key) && context.Request.HasFormContentType)
    - 覆盖 `WsDownloadSession`/`WsDownloadStream` 首块即读、404、0 字节、中途断连错误传播、提前释放解除背压；
    - 覆盖 `AccumulateBinaryFrame` 跨缓冲区 64KB+24B 分片重组与零拷贝快路径。
 
+### 三、同日追加：修复 Bug #9（`KeyProvider` 单例主密钥被解密流释放清零）及存量重加密迁移
+
+- **根因**：线上首请求 E2E 验证发现网关重启后首个下载请求（`id=452`）报 `tag mismatch`，后续请求全部成功。定位为 `KeyProvider.GetMasterKey()` 返回单例 `_masterKey` 直接引用，而 `AesGcmDecryptStream.Dispose()`/`DisposeAsync()` 调用 `Array.Clear(_masterKey, 0, _masterKey.Length)` 将内存主密钥清零。全量只读盘点确认：`wsdata` 中 **367** 个文件使用全零密钥、**2** 个使用真实 `encryption.key`；云端 `uploads` 中 **4** 个使用全零密钥。
+- **代码修复**：`KeyProvider.GetMasterKey()` 与 `RegisterHistoricalKey()` 改用防御性 `.Clone()`；`AesGcmEncryptStream` 构造时拷贝密钥并在 `Dispose()` 中清零自身副本；新增 2 项回归单测。
+- **数据迁移**：维护窗口停服并全量备份（`wsdata.bak-*`、`uploads.bak-*`）后，通过 SSH 管道将真实密钥仅读入内存，将全部 `367 + 4` 个全零密钥文件逐块重加密为真实 `encryption.key` 并全量回读校验明文 SHA256 后原子替换。
+
 ## 关联文档
 
 - [01-architecture.md](01-architecture.md) — 架构总览

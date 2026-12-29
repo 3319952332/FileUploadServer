@@ -83,9 +83,10 @@ public class AesGcmEncryptStream : Stream
         ILogger? logger = null)
     {
         _innerStream = innerStream ?? throw new ArgumentNullException(nameof(innerStream));
-        _masterKey = masterKey ?? throw new ArgumentNullException(nameof(masterKey));
+        ArgumentNullException.ThrowIfNull(masterKey);
         if (masterKey.Length != 32)
             throw new ArgumentException("Master key must be 32 bytes (256 bits).", nameof(masterKey));
+        _masterKey = (byte[])masterKey.Clone();
         if (blockSize <= 0 || blockSize > int.MaxValue - EncryptedFileConstants.ChunkOverhead)
             throw new ArgumentException($"Block size must be positive and less than {int.MaxValue - EncryptedFileConstants.ChunkOverhead}.", nameof(blockSize));
 
@@ -269,6 +270,7 @@ public class AesGcmEncryptStream : Stream
             {
                 _logger?.LogWarning(ex, "Error flushing during AesGcmEncryptStream dispose.");
             }
+            Array.Clear(_masterKey, 0, _masterKey.Length);
             Array.Clear(_pendingBuffer, 0, _pendingBuffer.Length);
         }
         base.Dispose(disposing);

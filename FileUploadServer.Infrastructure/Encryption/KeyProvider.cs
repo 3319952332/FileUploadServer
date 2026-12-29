@@ -62,12 +62,13 @@ public class KeyProvider : IKeyProvider
     {
         if (keyVersion == _currentKeyVersion)
         {
-            return _masterKey;
+            // 返回防御性拷贝，防止调用方（如 AesGcmDecryptStream.Dispose）清零单例内部密钥
+            return (byte[])_masterKey.Clone();
         }
 
         if (_historicalKeys.TryGetValue(keyVersion, out var historicalKey))
         {
-            return historicalKey;
+            return (byte[])historicalKey.Clone();
         }
 
         throw new KeyNotFoundException(
@@ -91,7 +92,7 @@ public class KeyProvider : IKeyProvider
         if (key.Length != 32)
             throw new ArgumentException("Historical key must be 32 bytes.", nameof(key));
 
-        _historicalKeys[version] = key;
+        _historicalKeys[version] = (byte[])key.Clone();
         _logger.LogDebug("Registered historical key version {Version}.", version);
     }
 
